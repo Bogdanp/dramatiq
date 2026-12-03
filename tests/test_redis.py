@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 from unittest import mock
 
@@ -7,7 +8,7 @@ import pytest
 import redis
 
 import dramatiq
-from dramatiq import Message, MessageProxy, QueueJoinTimeout
+from dramatiq import Message, MessageProxy, Middleware, QueueJoinTimeout, Worker
 from dramatiq.brokers.redis import MAINTENANCE_SCALE, RedisBroker
 from dramatiq.common import current_millis, dq_name, xq_name
 from dramatiq.errors import BrokerConnectionError, ConnectionClosed
@@ -507,3 +508,74 @@ def test_redis_join_race_condition(redis_broker):
 
     assert called
     assert size == [4, 4, 2, 2]
+
+
+@pytest.mark.parametrize("exc_cls", [redis.ConnectionError, redis.TimeoutError])
+def test_redis_consumer_requeue_raises_connection_closed(exc_cls):
+    # Given that I have a Redis broker whose do_requeue raises a Redis connection/timeout error
+    broker = RedisBroker(client=mock.MagicMock())
+    consumer = broker.consume("default", prefetch=1, timeout=100)
+    message = MessageProxy(
+        Message(queue_name="default", actor_name="do_work", args=(), kwargs={}, options={"redis_message_id": "x"})
+    )
+
+    with mock.patch.object(broker, "do_requeue", side_effect=exc_cls("connection lost")):
+        # When I requeue a message
+        # Then I expect ConnectionClosed to be raised
+        with pytest.raises(ConnectionClosed):
+            consumer.requeue([message])
+
+
+@pytest.mark.parametrize("exc_cls", [redis.ConnectionError, redis.TimeoutError])
+def test_redis_worker_stop_completes_when_requeue_loses_connection(exc_cls):
+    # Given that I have a Redis broker with a middleware spying on worker shutdown
+    events = []
+
+    class SpyMiddleware(Middleware):
+        def after_worker_shutdown(self, broker, worker):
+            events.append("after_worker_shutdown")
+
+    broker = RedisBroker(client=mock.MagicMock(), middleware=[SpyMiddleware()])
+
+    @dramatiq.actor(broker=broker)
+    def do_work():
+        pass
+
+    message = do_work.message().copy(options={"redis_message_id": "msg-1"})
+    ready_to_fetch = threading.Event()
+    fetched = False
+
+    def fake_do_fetch(queue_name, count):
+        nonlocal fetched
+        if queue_name == do_work.queue_name and ready_to_fetch.is_set() and not fetched:
+            fetched = True
+            return [message.encode()]
+        return []
+
+    worker = Worker(broker, worker_threads=1, worker_timeout=10)
+    with (
+        mock.patch.object(broker, "do_fetch", side_effect=fake_do_fetch),
+        mock.patch.object(broker, "do_requeue", side_effect=exc_cls("connection lost")) as requeue_mock,
+    ):
+        worker.start()
+        try:
+            # Pause worker threads so the prefetched message remains in work_queue until stop()
+            for worker_thread in worker.workers:
+                worker_thread.pause()
+                worker_thread.paused_event.wait()
+
+            ready_to_fetch.set()
+            deadline = time.monotonic() + 5.0
+            while worker.work_queue.qsize() < 1 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert worker.work_queue.qsize() == 1
+        except BaseException:
+            worker.stop(timeout=1000)
+            raise
+
+        # When I stop the worker while Redis is unreachable during requeue
+        # Then stop() does not raise and after_worker_shutdown still runs
+        worker.stop(timeout=1000)
+
+        requeue_mock.assert_called_once()
+    assert "after_worker_shutdown" in events
