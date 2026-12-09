@@ -507,3 +507,212 @@ def test_redis_join_race_condition(redis_broker):
 
     assert called
     assert size == [4, 4, 2, 2]
+
+
+def _acks(broker, queue_name):
+    return broker.client.smembers("dramatiq:__acks__.%s.%s" % (broker.broker_id, queue_name))
+
+
+def test_redis_consumer_requeues_messages_whose_fetch_reply_was_lost(redis_broker):
+    # Given that I have an actor and three enqueued messages
+    @dramatiq.actor
+    def do_work():
+        pass
+
+    sent = {do_work.send().message_id for _ in range(3)}
+
+    # And a consumer whose fetch runs on Redis but loses the reply
+    consumer = redis_broker.consume(do_work.queue_name, prefetch=3, timeout=100)
+    do_fetch = redis_broker.do_fetch
+
+    def fetch_then_drop(*args):
+        do_fetch(*args)
+        raise redis.ConnectionError("Connection closed by server.")
+
+    with mock.patch.object(redis_broker, "do_fetch", side_effect=fetch_then_drop):
+        with pytest.raises(ConnectionClosed):
+            next(consumer)
+
+    # Then the messages sit in this broker's ack set
+    assert len(_acks(redis_broker, do_work.queue_name)) == 3
+
+    # When the worker replaces the consumer, as it does after a connection error
+    consumer.close()
+    consumer = redis_broker.consume(do_work.queue_name, prefetch=3, timeout=100)
+
+    # Then the new consumer gets all three messages
+    received = {next(consumer).message_id for _ in range(3)}
+    assert received == sent
+
+
+def test_redis_consumer_does_not_requeue_in_flight_messages_after_reconnect(redis_broker):
+    # Given that I have an actor and two enqueued messages
+    @dramatiq.actor
+    def do_work():
+        pass
+
+    do_work.send()
+    do_work.send()
+
+    # And a consumer that has handed out one message and cached the other
+    consumer = redis_broker.consume(do_work.queue_name, prefetch=2, timeout=100)
+    in_flight = next(consumer)
+    assert len(consumer.message_cache) == 1
+
+    # When the consumer is replaced after a connection error, dropping its cache
+    consumer.close()
+    consumer = redis_broker.consume(do_work.queue_name, prefetch=2, timeout=100)
+
+    # Then the new consumer gets the cached message back, but not the in-flight one
+    redelivered = next(consumer)
+    assert redelivered.message_id != in_flight.message_id
+    assert next(consumer) is None
+
+    # And acking both through the new consumer empties the ack set
+    consumer.ack(in_flight)
+    consumer.ack(redelivered)
+    assert not _acks(redis_broker, do_work.queue_name)
+
+
+def test_redis_worker_processes_every_message_when_a_fetch_reply_is_lost(redis_broker, monkeypatch):
+    # Given that the worker restarts its consumer quickly after a connection error
+    monkeypatch.setattr("dramatiq.worker.CONSUMER_RESTART_DELAY_SECS", 0.1)
+
+    # And an actor that records the messages it runs
+    runs = []
+
+    @dramatiq.actor
+    def do_work(n):
+        runs.append(n)
+
+    # And Redis loses the reply of the first fetch after running it
+    do_fetch = redis_broker.do_fetch
+    dropped = []
+
+    def fetch(*args):
+        messages = do_fetch(*args)
+        if messages and not dropped:
+            dropped.append(len(messages))
+            raise redis.ConnectionError("Connection closed by server.")
+        return messages
+
+    for n in range(20):
+        do_work.send(n)
+
+    with mock.patch.object(redis_broker, "do_fetch", side_effect=fetch):
+        with worker(redis_broker, worker_threads=4) as w:
+            # When the worker processes the queue
+            redis_broker.join(do_work.queue_name, timeout=10_000)
+            w.join()
+
+    # Then the dropped fetch actually took messages
+    assert dropped and dropped[0] > 0
+    # And every message ran exactly once
+    assert sorted(runs) == list(range(20))
+
+
+def test_redis_consumer_requeues_messages_from_a_silently_retried_fetch(redis_broker):
+    # Given that I have an actor and four enqueued messages
+    @dramatiq.actor
+    def do_work():
+        pass
+
+    sent = {do_work.send().message_id for _ in range(4)}
+
+    # And a consumer whose first fetch runs twice on Redis, as when the client
+    # retries a command whose reply was lost, so only the second result comes back
+    consumer = redis_broker.consume(do_work.queue_name, prefetch=2, timeout=100)
+    do_fetch = redis_broker.do_fetch
+
+    def fetch_twice(*args):
+        do_fetch(*args)
+        return do_fetch(*args)
+
+    with mock.patch.object(redis_broker, "do_fetch", side_effect=fetch_twice):
+        first = [next(consumer), next(consumer)]
+
+    # Then the first two messages sit in the ack set without being handed out
+    assert len(_acks(redis_broker, do_work.queue_name)) == 4
+    for message in first:
+        consumer.ack(message)
+
+    # When the consumer reconciles before its next fetch
+    consumer.reconcile_interval = 0
+
+    # Then it gets the other two messages back
+    rest = [next(consumer), next(consumer)]
+    assert {m.message_id for m in first + rest} == sent
+
+
+def test_redis_broker_reconcile_interval_defaults_to_a_quarter_of_the_heartbeat_timeout():
+    assert RedisBroker(heartbeat_timeout=8000).reconcile_interval == 2000
+    assert RedisBroker(heartbeat_timeout=8000, reconcile_interval=500).reconcile_interval == 500
+
+
+def test_redis_consumer_does_not_reconcile_while_another_consumer_shares_the_queue(redis_broker):
+    # Given that I have an actor and two enqueued messages
+    @dramatiq.actor
+    def do_work():
+        pass
+
+    do_work.send()
+    do_work.send()
+
+    # And one consumer that has both messages in its cache
+    first = redis_broker.consume(do_work.queue_name, prefetch=2, timeout=100)
+    next(first)
+    assert len(first.message_cache) == 1
+
+    # When a second consumer on the same queue reconciles
+    second = redis_broker.consume(do_work.queue_name, prefetch=2, timeout=100)
+    second.reconcile()
+
+    # Then it leaves the first consumer's cached message alone
+    assert len(_acks(redis_broker, do_work.queue_name)) == 2
+    assert redis_broker.client.llen("dramatiq:%s" % do_work.queue_name) == 0
+
+
+@pytest.mark.parametrize("requeue_fails", [False, True])
+def test_redis_worker_runs_delayed_messages_after_a_connection_error(redis_broker, monkeypatch, requeue_fails):
+    # Given that the worker restarts its consumers quickly and reconciles often
+    monkeypatch.setattr("dramatiq.worker.CONSUMER_RESTART_DELAY_SECS", 0.1)
+    redis_broker.reconcile_interval = 100
+
+    # And an actor that records its runs
+    runs = []
+
+    @dramatiq.actor
+    def do_work():
+        runs.append(time.monotonic())
+
+    # And a worker that is holding a delayed message
+    do_work.send_with_options(delay=1500)
+    do_fetch, do_requeue = redis_broker.do_fetch, redis_broker.do_requeue
+    failures = []
+
+    def fetch(queue_name, *args):
+        # When the delay queue's next fetch loses its connection
+        if queue_name == dq_name(do_work.queue_name) and not failures and _acks(redis_broker, queue_name):
+            failures.append(queue_name)
+            raise redis.ConnectionError("Connection closed by server.")
+        return do_fetch(queue_name, *args)
+
+    def requeue(queue_name, *args):
+        # (and, in one variant, Redis is still down when the worker requeues)
+        if requeue_fails and len(failures) == 1:
+            failures.append("requeue")
+            raise redis.ConnectionError("Connection refused.")
+        return do_requeue(queue_name, *args)
+
+    with mock.patch.object(redis_broker, "do_fetch", side_effect=fetch):
+        with mock.patch.object(redis_broker, "do_requeue", side_effect=requeue):
+            with worker(redis_broker, worker_threads=2):
+                deadline = time.monotonic() + 10
+                while not runs and time.monotonic() < deadline:
+                    time.sleep(0.1)
+
+    # Then the connection error happened while the message was delayed
+    assert failures[0] == dq_name(do_work.queue_name)
+    assert ("requeue" in failures) == requeue_fails
+    # And the message still ran, once
+    assert len(runs) == 1

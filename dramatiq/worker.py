@@ -324,6 +324,13 @@ class ConsumerThread(Thread):
 
             except BrokerConnectionError as e:
                 self.logger.critical("Consumer encountered a connection error: %s", e)
+                # The new consumer starts with an empty delay queue, so give
+                # the broker a chance to take these back (a no-op for brokers
+                # that redeliver unacked messages on disconnect).
+                try:
+                    self.requeue_messages(item.message for item in iter_queue(self.delay_queue))
+                except BrokerConnectionError:
+                    self.logger.debug("Failed to requeue delayed messages after a connection error.", exc_info=True)
                 self.delay_queue = PriorityQueue()
 
             except Exception:
