@@ -173,6 +173,31 @@ elseif command == "fetch" then
     end
 
 
+-- Moves messages in this worker's ack set that it never handed out
+-- back to their queue.  ARGS are the ids the worker has handed out
+-- and not yet acked, nacked or requeued.  A fetch whose reply was lost
+-- to a connection error leaves its messages in the ack set without
+-- the worker knowing about them.  Returns the number requeued.
+elseif command == "reconcile" then
+    local handed_out = {}
+    for i=1,#ARGS do
+        handed_out[ARGS[i]] = true
+    end
+
+    local requeued = 0
+    for _, message_id in ipairs(redis.call("smembers", queue_acks)) do
+        if not handed_out[message_id] then
+            redis.call("srem", queue_acks, message_id)
+            if redis.call("hexists", queue_messages, message_id) > 0 then
+                redis.call("rpush", queue_full_name, message_id)
+                requeued = requeued + 1
+            end
+        end
+    end
+
+    return requeued
+
+
 -- Moves fetched-but-not-processed messages back to their queues on
 -- worker shutdown.
 elseif command == "requeue" then

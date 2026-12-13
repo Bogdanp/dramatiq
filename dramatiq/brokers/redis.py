@@ -20,6 +20,8 @@ from __future__ import annotations
 import glob
 import random
 import time
+import weakref
+from collections import defaultdict
 from os import path
 from threading import Lock
 from typing import Optional
@@ -81,6 +83,10 @@ class RedisBroker(Broker):
         offline.
       dead_message_ttl(int): The amount of time (in ms) that
         dead-lettered messages are kept in Redis for.
+      reconcile_interval(int): How often (in ms) each consumer
+        requeues messages in its ack set that it never handed out,
+        e.g. because a fetch's reply was lost to a connection error.
+        Defaults to a quarter of ``heartbeat_timeout``.
       client(redis.Redis): A redis client to use.
       **parameters: Connection parameters are passed directly
         to :class:`redis.Redis`.
@@ -97,6 +103,7 @@ class RedisBroker(Broker):
         maintenance_chance=DEFAULT_MAINTENANCE_CHANCE,
         heartbeat_timeout=DEFAULT_HEARTBEAT_TIMEOUT,
         dead_message_ttl=DEFAULT_DEAD_MESSAGE_TTL,
+        reconcile_interval=None,
         client=None,
         **parameters,
     ):
@@ -110,9 +117,16 @@ class RedisBroker(Broker):
         self.maintenance_chance = maintenance_chance
         self.heartbeat_timeout = heartbeat_timeout
         self.dead_message_ttl = dead_message_ttl
+        self.reconcile_interval = heartbeat_timeout // 4 if reconcile_interval is None else reconcile_interval
         self.queues = set()
         self.client = client or redis.Redis(**parameters)
         self.scripts = {name: self.client.register_script(script) for name, script in _scripts.items()}
+
+        # Redis message ids per queue that a consumer has handed out and that
+        # haven't been acked, nacked or requeued yet.  Consumers are recreated
+        # after a connection error, so this lives on the broker.
+        self._handed_out = defaultdict(set)
+        self._consumers = defaultdict(weakref.WeakSet)
 
     @property
     def consumer_class(self):
@@ -298,6 +312,10 @@ class _RedisConsumer(Consumer):
         self.message_cache = []
         self.queued_message_ids = set()
         self.misses = 0
+        # Reconcile before the first fetch, then at most every reconcile_interval.
+        self.last_reconcile = 0
+        self.reconcile_interval = broker.reconcile_interval
+        broker._consumers[queue_name].add(self)
 
     @property
     def outstanding_message_count(self):
@@ -311,6 +329,9 @@ class _RedisConsumer(Consumer):
             self.broker.do_ack(self.queue_name, message.options["redis_message_id"])
         except (redis.ConnectionError, redis.TimeoutError) as e:
             raise ConnectionClosed(e) from None
+        else:
+            # Only once Redis has it; the worker retries a failed ack.
+            self.broker._handed_out[self.queue_name].discard(message.options["redis_message_id"])
         finally:
             self.queued_message_ids.discard(message.message_id)
 
@@ -320,6 +341,9 @@ class _RedisConsumer(Consumer):
             self.broker.do_nack(self.queue_name, message.options["redis_message_id"])
         except (redis.ConnectionError, redis.TimeoutError) as e:
             raise ConnectionClosed(e) from None
+        else:
+            # Only once Redis has it; the worker retries a failed nack.
+            self.broker._handed_out[self.queue_name].discard(message.options["redis_message_id"])
         finally:
             self.queued_message_ids.discard(message.message_id)
 
@@ -328,8 +352,14 @@ class _RedisConsumer(Consumer):
         if not message_ids:
             return
 
+        # If this fails, the next reconcile requeues them instead.
+        self.broker._handed_out[self.queue_name].difference_update(message_ids)
+
         self.logger.debug("Re-enqueueing %r on queue %r.", message_ids, self.queue_name)
-        self.broker.do_requeue(self.queue_name, *message_ids)
+        try:
+            self.broker.do_requeue(self.queue_name, *message_ids)
+        except (redis.ConnectionError, redis.TimeoutError) as e:
+            raise ConnectionClosed(e) from None
 
     def __next__(self):
         try:
@@ -351,11 +381,16 @@ class _RedisConsumer(Consumer):
 
                     message = Message.decode(data)
                     self.queued_message_ids.add(message.message_id)
+                    self.broker._handed_out[self.queue_name].add(message.options["redis_message_id"])
                     return MessageProxy(message)
                 except IndexError:
                     # If there are fewer messages currently being
                     # processed than we're allowed to prefetch,
                     # prefetch up to that number of messages.
+                    if current_millis() - self.last_reconcile >= self.reconcile_interval:
+                        self.reconcile()
+                        self.last_reconcile = current_millis()
+
                     messages = []
                     if self.outstanding_message_count < self.prefetch:
                         self.message_cache = messages = self.broker.do_fetch(
@@ -371,6 +406,39 @@ class _RedisConsumer(Consumer):
                         return None
         except (redis.ConnectionError, redis.TimeoutError) as e:
             raise ConnectionClosed(e) from None
+
+    def reconcile(self):
+        """Requeue messages in this broker's ack set that were never handed out.
+
+        A fetch can move messages into the ack set and then lose its reply
+        to a connection error (redis-py may retry it, and the second run
+        returns other messages), and a consumer that is replaced after a
+        connection error drops its message cache.  Either way those
+        messages sit in the ack set of a live broker, so maintenance never
+        requeues them.
+
+        This runs on the consumer thread right before a fetch, when the
+        message cache is empty, so every id in the ack set should have been
+        handed out.  Ids are only handed out on this thread, and an id only
+        leaves the handed-out set after Redis has acked it, so the snapshot
+        below can't make the script requeue a message that's in flight.
+        """
+        if len(self.broker._consumers[self.queue_name]) > 1:
+            # Another consumer on this queue may hold some of these ids in its cache.
+            return
+
+        handed_out = list(self.broker._handed_out[self.queue_name])
+        requeued = self.broker.do_reconcile(self.queue_name, *handed_out)
+        if requeued:
+            self.logger.warning(
+                "Requeued %d message(s) on queue %r that were fetched but never handed out.",
+                requeued,
+                self.queue_name,
+            )
+
+    def close(self):
+        self.broker._consumers[self.queue_name].discard(self)
+        super().close()
 
 
 _scripts = {}

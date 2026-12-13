@@ -15,10 +15,19 @@ Fixed
   broker, so a socket timeout while fetching, acking or nacking is reported
   as a closed connection instead of an unexpected error.
   (`#894`_, `#895`_, `@HardMax71`_, `@LincolnPuzey`_)
+* Requeue messages that sit in a live Redis broker's ack set without being
+  handed out.  A fetch whose reply was lost to a connection error (whether
+  redis-py retried it or the consumer was restarted), and delayed messages
+  the worker dropped after a connection error, used to stay there until the
+  worker process was replaced.  Consumers now check every
+  ``reconcile_interval`` (a new ``RedisBroker`` option, a quarter of
+  ``heartbeat_timeout`` by default).  (`#925`_, `@biplabku`_)
 
 .. _#894: https://github.com/Bogdanp/dramatiq/issues/894
 .. _#895: https://github.com/Bogdanp/dramatiq/pull/895
+.. _#925: https://github.com/Bogdanp/dramatiq/issues/925
 .. _@HardMax71: https://github.com/HardMax71
+.. _@biplabku: https://github.com/biplabku
 
 
 `2.2.1`_ -- 2026-09-01

@@ -81,3 +81,4 @@ of those changes to CLEARTYPE SRL.
 | [@JoaoAlmeida20](https://github.com/JoaoAlmeida20)     | João Almeida           |
 | [@albcunha](https://github.com/albcunha)               | Alberto Cunha          |
 | [@HardMax71](https://github.com/HardMax71)             | Max Azatian            |
+| [@biplabku](https://github.com/biplabku)               | Biplab Das             |
