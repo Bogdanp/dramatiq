@@ -44,14 +44,22 @@
 
 local namespace = KEYS[1]
 
+-- ARGV[2] (caller timestamp) is kept in place so argument positions do not
+-- shift, but is no longer used for liveness because the script reads the
+-- Redis server clock below.
 local command = ARGV[1]
-local timestamp = ARGV[2]
 local queue_name = ARGV[3]
 local worker_id = ARGV[4]
 local heartbeat_timeout = ARGV[5]
 local dead_message_ttl = ARGV[6]
 local do_maintenance = ARGV[7]
 local max_unpack_size = ARGV[8]
+
+-- Use the Redis server clock so every worker measures liveness against
+-- the same time source. A worker whose own clock is skewed can no longer
+-- declare its peers dead.
+local server_time = redis.call("TIME")
+local timestamp = tonumber(server_time[1]) * 1000 + math.floor(tonumber(server_time[2]) / 1000)
 
 local acks = namespace .. ":__acks__." .. worker_id
 local heartbeats = namespace .. ":__heartbeats__"

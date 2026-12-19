@@ -11,11 +11,18 @@ All notable changes to this project will be documented in this file.
 Fixed
 ^^^^^
 
+* Read the Redis server clock (``TIME``) instead of the caller's timestamp in
+  ``dispatch.lua`` so a worker whose own clock is skewed ahead cannot treat
+  live peers' heartbeats as stale and requeue their unacked messages.
+  (`#929`_, `@biplabku`_, `@Tuhin-SnapD`_)
 * Treat ``redis.TimeoutError`` like ``redis.ConnectionError`` in the Redis
   broker, so a socket timeout while fetching, acking or nacking is reported
   as a closed connection instead of an unexpected error.
   (`#894`_, `#895`_, `@HardMax71`_, `@LincolnPuzey`_)
 
+.. _#929: https://github.com/Bogdanp/dramatiq/issues/929
+.. _@biplabku: https://github.com/biplabku
+.. _@Tuhin-SnapD: https://github.com/Tuhin-SnapD
 .. _#894: https://github.com/Bogdanp/dramatiq/issues/894
 .. _#895: https://github.com/Bogdanp/dramatiq/pull/895
 .. _@HardMax71: https://github.com/HardMax71

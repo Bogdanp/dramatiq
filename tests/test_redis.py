@@ -172,6 +172,55 @@ def test_redis_unacked_messages_can_be_requeued(redis_broker):
     assert set(message_ids) == set(queued)
 
 
+def test_redis_skewed_clock_does_not_requeue_live_peer_messages(redis_broker):
+    # Given that I have a live worker A with an unacked in-flight message
+    queue_name = "some-queue"
+    live_message_id = b"live-message"
+    dead_message_id = b"dead-message"
+    live_broker_id = redis_broker.broker_id
+    dead_broker_id = "dead-worker-id"
+
+    redis_broker.declare_queue(queue_name)
+    redis_broker.do_enqueue(queue_name, live_message_id, b"live-data")
+    redis_broker.do_fetch(queue_name, 1)
+
+    live_ack_group = "%s:__acks__.%s.%s" % (redis_broker.namespace, live_broker_id, queue_name)
+    heartbeats_key = "%s:__heartbeats__" % redis_broker.namespace
+    queue_key = "%s:%s" % (redis_broker.namespace, queue_name)
+
+    assert live_message_id in redis_broker.client.smembers(live_ack_group)
+    assert redis_broker.client.zscore(heartbeats_key, live_broker_id) is not None
+
+    # And a genuinely expired worker whose heartbeat is older than heartbeat_timeout
+    dead_broker = RedisBroker(client=redis_broker.client, namespace=redis_broker.namespace)
+    dead_broker.broker_id = dead_broker_id
+    dead_broker.do_enqueue(queue_name, dead_message_id, b"dead-data")
+    dead_broker.do_fetch(queue_name, 1)
+
+    dead_ack_group = "%s:__acks__.%s.%s" % (redis_broker.namespace, dead_broker_id, queue_name)
+    seconds, microseconds = redis_broker.client.time()
+    server_now = seconds * 1000 + microseconds // 1000
+    redis_broker.client.zadd(heartbeats_key, {dead_broker_id: server_now - redis_broker.heartbeat_timeout - 10000})
+
+    # When broker B with a clock 90 seconds ahead forces maintenance
+    skewed_broker = RedisBroker(client=redis_broker.client, namespace=redis_broker.namespace)
+    skewed_broker.heartbeat_timeout = redis_broker.heartbeat_timeout
+    skewed_broker.maintenance_chance = MAINTENANCE_SCALE
+    future_timestamp = server_now + 90000
+
+    with mock.patch("dramatiq.brokers.redis.current_millis", return_value=future_timestamp):
+        skewed_broker.do_qsize(queue_name)
+
+    # Then the live peer's message must NOT be requeued and must remain in A's ack set
+    queued = redis_broker.client.lrange(queue_key, 0, -1)
+    assert live_message_id not in queued
+    assert live_message_id in redis_broker.client.smembers(live_ack_group)
+
+    # And the truly dead worker's message must still be requeued
+    assert dead_message_id in queued
+    assert dead_message_id not in redis_broker.client.smembers(dead_ack_group)
+
+
 def test_redis_messages_can_be_dead_lettered(redis_broker, redis_worker):
     # Given that I have an actor that always fails
     @dramatiq.actor(max_retries=0)
