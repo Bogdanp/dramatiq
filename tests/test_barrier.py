@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from dramatiq.rate_limits import Barrier
+from dramatiq.rate_limits.backends import StubBackend
 
 
 def test_barrier(rate_limiter_backend):
@@ -60,3 +61,26 @@ def test_barriers_can_timeout(rate_limiter_backend):
         assert not barrier.wait(timeout=1000)
     except NotImplementedError:
         pytest.skip("Waiting is not supported under this backend.")
+
+
+def test_stub_backend_wait_after_notify():
+    # Given a stub backend that was notified before anyone waited
+    backend = StubBackend()
+    backend.wait_notify("barrier@events", ttl=30000)
+
+    # When a party waits afterwards
+    # Then it should see the notification instead of timing out
+    assert backend.wait("barrier@events", timeout=1000)
+    assert backend.wait("barrier@events", timeout=None)
+
+
+def test_stub_backend_wait_times_out_without_notify():
+    backend = StubBackend()
+    assert not backend.wait("barrier@events", timeout=100)
+
+
+def test_stub_backend_notification_expires():
+    backend = StubBackend()
+    backend.wait_notify("barrier@events", ttl=50)
+    time.sleep(0.08)
+    assert not backend.wait("barrier@events", timeout=100)

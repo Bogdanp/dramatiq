@@ -73,11 +73,15 @@ class StubBackend(RateLimiterBackend):
     def wait(self, key, timeout):
         cond = self.conditions[key]
         with cond:
-            return cond.wait(timeout=timeout / 1000)
+            return cond.wait_for(
+                lambda: self._get(key) is not None,
+                timeout=None if timeout is None else timeout / 1000,
+            )
 
     def wait_notify(self, key, ttl):
         cond = self.conditions[key]
         with cond:
+            self._put(key, True, ttl)
             cond.notify_all()
 
     def _get(self, key, *, default=None):
