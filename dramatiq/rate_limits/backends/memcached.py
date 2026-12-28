@@ -39,10 +39,10 @@ class MemcachedBackend(RateLimiterBackend):
     """
 
     def __init__(self, *, pool=None, pool_size=8, **parameters):
-        if pool is None:
-            parameters.setdefault("behaviors", {"cas": True})
-            pool = ClientPool(Client(**parameters), pool_size)
-        self.pool = pool
+        behaviors = parameters.setdefault("behaviors", {})
+        behaviors["cas"] = True
+
+        self.pool = pool or ClientPool(Client(**parameters), pool_size)
 
     def add(self, key, value, ttl):
         with self.pool.reserve(block=True) as client:
@@ -64,6 +64,7 @@ class MemcachedBackend(RateLimiterBackend):
         ttl = int(ttl / 1000)
         with self.pool.reserve(block=True) as client:
             client.add(key, 0, time=ttl)
+
             while True:
                 value, cid = client.gets(key)
                 if cid is None:
