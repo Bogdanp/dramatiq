@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from pylibmc import Client, ClientPool
+from pylibmc import Client, ClientPool, NotFound
 
 from ..backend import RateLimiterBackend
 
@@ -42,7 +42,9 @@ class MemcachedBackend(RateLimiterBackend):
 
     def __init__(self, *, pool=None, pool_size=8, **parameters):
         if pool is None:
-            pool = ClientPool(Client(**parameters), pool_size)
+            behaviors = {"cas": True}
+            behaviors.update(parameters.pop("behaviors", {}))
+            pool = ClientPool(Client(behaviors=behaviors, **parameters), pool_size)
         self.pool = pool
 
     def add(self, key, value, ttl):
@@ -51,7 +53,11 @@ class MemcachedBackend(RateLimiterBackend):
 
     def incr(self, key, amount, maximum, ttl):
         with self.pool.reserve(block=True) as client:
-            value = client.incr(key, amount)
+            try:
+                value = client.incr(key, amount)
+            except NotFound:
+                return False
+
             if value > maximum:
                 client.decr(key, amount)
                 return False
@@ -59,9 +65,25 @@ class MemcachedBackend(RateLimiterBackend):
 
     def decr(self, key, amount, minimum, ttl):
         with self.pool.reserve(block=True) as client:
-            return client.decr(key, amount) >= minimum
+            try:
+                value = client.decr(key, amount)
+                if value >= minimum:
+                    client.touch(key, time=int(ttl / 1000))
+                    return True
+                return False
+            except NotFound:
+                return False
 
     def incr_and_sum(self, key, keys, amount, maximum, ttl):
-        raise NotImplementedError(
-            "MemcachedBackend does not support distributed rate limiting."
-        )
+        with self.pool.reserve(block=True) as client:
+            while True:
+                value, cas = client.gets(key)
+                if value is None:
+                    return False
+
+                total = sum(client.get_many(keys).values()) + amount
+                if total > maximum:
+                    return False
+
+                if client.cas(key, value + amount, cas, time=int(ttl / 1000)):
+                    return True
