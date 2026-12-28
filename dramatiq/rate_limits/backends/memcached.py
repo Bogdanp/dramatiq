@@ -59,23 +59,27 @@ class MemcachedBackend(RateLimiterBackend):
             return True
 
     def decr(self, key, amount, minimum, ttl):
+        ttl = int(ttl / 1000)
         with self.pool.reserve(block=True) as client:
             try:
                 value = client.decr(key, amount)
+                client.touch(key, time=ttl)
             except NotFound:
                 return False
-
-            if value >= minimum:
-                client.touch(key, time=int(ttl / 1000))
-                return True
-            return False
+            return value >= minimum
 
     def incr_and_sum(self, key, keys, amount, maximum, ttl):
+        ttl = int(ttl / 1000)
         with self.pool.reserve(block=True) as client:
             while True:
                 try:
                     value, cas = client.gets(key)
                 except NotFound:
+                    value, cas = 0, None
+                    client.add(key, value, time=ttl)
+                    continue
+
+                if value + amount > maximum:
                     return False
 
                 total = amount
@@ -86,5 +90,5 @@ class MemcachedBackend(RateLimiterBackend):
                 if total > maximum:
                     return False
 
-                if client.cas(key, value + amount, cas, time=int(ttl / 1000)):
+                if client.cas(key, value + amount, cas, time=ttl):
                     return True
