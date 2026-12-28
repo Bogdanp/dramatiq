@@ -34,15 +34,16 @@ class MemcachedBackend(RateLimiterBackend):
       pool(ClientPool): An optional pylibmc client pool to use.  If
         this is passed, all other connection params are ignored.
       pool_size(int): The size of the connection pool to use.
-      **parameters: Connection parameters are passed directly
-        to :class:`pylibmc.Client`.
+      **kwargs: Connection parameters are passed directly to
+        :class:`pylibmc.Client`.
+
+    .. _Memcached: https://memcached.org
     """
 
-    def __init__(self, *, pool=None, pool_size=8, **parameters):
-        behaviors = parameters.setdefault("behaviors", {})
-        behaviors["cas"] = True
-
-        self.pool = pool or ClientPool(Client(**parameters), pool_size)
+    def __init__(self, *, pool=None, pool_size=8, **kwargs):
+        if pool is None:
+            pool = ClientPool(Client(**kwargs), pool_size)
+        self.pool = pool
 
     def add(self, key, value, ttl):
         with self.pool.reserve(block=True) as client:
@@ -50,34 +51,26 @@ class MemcachedBackend(RateLimiterBackend):
 
     def incr(self, key, amount, maximum, ttl):
         with self.pool.reserve(block=True) as client:
-            return client.incr(key, amount) <= maximum
+            try:
+                value = client.incr(key, amount)
+            except NotFound:
+                client.add(key, amount, time=int(ttl / 1000))
+                value = amount
 
-    def decr(self, key, amount, minimum, ttl):
+            if value > maximum:
+                client.decr(key, amount)
+                return False
+            return True
+
+    def decr(self, key, amount):
         with self.pool.reserve(block=True) as client:
-            return client.decr(key, amount) >= minimum
+            try:
+                client.decr(key, amount)
+            except NotFound:
+                pass
 
-    def incr_and_sum(self, key, keys, amount, maximum, ttl):
-        ttl = int(ttl / 1000)
-        with self.pool.reserve(block=True) as client:
-            client.add(key, 0, time=ttl)
+    def wait(self, key, timeout):
+        raise NotImplementedError
 
-            while True:
-                value, cid = client.gets(key)
-                if cid is None:
-                    return False
-
-                value += amount
-                if value > maximum:
-                    return False
-
-                mapping = client.get_multi(keys())
-                total = amount + sum(mapping.values())
-                if total > maximum:
-                    return False
-
-                try:
-                    swapped = client.cas(key, value, cid, ttl)
-                    if swapped:
-                        return True
-                except NotFound:  # pragma: no cover
-                    continue
+    def wait_notify(self, key, ttl):
+        raise NotImplementedError
