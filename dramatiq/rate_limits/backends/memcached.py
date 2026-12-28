@@ -65,24 +65,24 @@ class MemcachedBackend(RateLimiterBackend):
     def incr_and_sum(self, key, keys, amount, maximum, ttl):
         ttl = int(ttl / 1000)
         with self.pool.reserve(block=True) as client:
+            client.add(key, 0, time=ttl)
             while True:
-                try:
-                    value, cas = client.gets(key)
-                except NotFound:
-                    value, cas = 0, None
-                    client.add(key, value, time=ttl)
-                    continue
-
-                if value + amount > maximum:
+                value, cid = client.gets(key)
+                if cid is None:
                     return False
 
-                total = amount
-                for k, v in client.get_multi(keys()).items():
-                    if k != key:
-                        total += v
+                value += amount
+                if value > maximum:
+                    return False
 
+                mapping = client.get_multi(keys())
+                total = amount + sum(mapping.values())
                 if total > maximum:
                     return False
 
-                if client.cas(key, value + amount, cas, time=ttl):
-                    return True
+                try:
+                    swapped = client.cas(key, value, cid, ttl)
+                    if swapped:
+                        return True
+                except NotFound:  # pragma: no cover
+                    continue
