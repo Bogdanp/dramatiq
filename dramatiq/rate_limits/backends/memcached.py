@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from pylibmc import Client, ClientPool, NotFound
+from pylibmc import Client, ClientPool
 
 from ..backend import RateLimiterBackend
 
@@ -34,15 +34,15 @@ class MemcachedBackend(RateLimiterBackend):
       pool(ClientPool): An optional pylibmc client pool to use.  If
         this is passed, all other connection params are ignored.
       pool_size(int): The size of the connection pool to use.
-      **kwargs: Connection parameters are passed directly to
+      **parameters: Connection parameters are passed directly to
         :class:`pylibmc.Client`.
 
     .. _Memcached: https://memcached.org
     """
 
-    def __init__(self, *, pool=None, pool_size=8, **kwargs):
+    def __init__(self, *, pool=None, pool_size=8, **parameters):
         if pool is None:
-            pool = ClientPool(Client(**kwargs), pool_size)
+            pool = ClientPool(Client(**parameters), pool_size)
         self.pool = pool
 
     def add(self, key, value, ttl):
@@ -51,26 +51,17 @@ class MemcachedBackend(RateLimiterBackend):
 
     def incr(self, key, amount, maximum, ttl):
         with self.pool.reserve(block=True) as client:
-            try:
-                value = client.incr(key, amount)
-            except NotFound:
-                client.add(key, amount, time=int(ttl / 1000))
-                value = amount
-
+            value = client.incr(key, amount)
             if value > maximum:
                 client.decr(key, amount)
                 return False
             return True
 
-    def decr(self, key, amount):
+    def decr(self, key, amount, minimum, ttl):
         with self.pool.reserve(block=True) as client:
-            try:
-                client.decr(key, amount)
-            except NotFound:
-                pass
+            return client.decr(key, amount) >= minimum
 
-    def wait(self, key, timeout):
-        raise NotImplementedError
-
-    def wait_notify(self, key, ttl):
-        raise NotImplementedError
+    def incr_and_sum(self, key, keys, amount, maximum, ttl):
+        raise NotImplementedError(
+            "MemcachedBackend does not support distributed rate limiting."
+        )
