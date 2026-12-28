@@ -42,9 +42,7 @@ class MemcachedBackend(RateLimiterBackend):
 
     def __init__(self, *, pool=None, pool_size=8, **parameters):
         if pool is None:
-            behaviors = {"cas": True}
-            behaviors.update(parameters.pop("behaviors", {}))
-            pool = ClientPool(Client(behaviors=behaviors, **parameters), pool_size)
+            pool = ClientPool(Client(**parameters), pool_size)
         self.pool = pool
 
     def add(self, key, value, ttl):
@@ -53,11 +51,7 @@ class MemcachedBackend(RateLimiterBackend):
 
     def incr(self, key, amount, maximum, ttl):
         with self.pool.reserve(block=True) as client:
-            try:
-                value = client.incr(key, amount)
-            except NotFound:
-                return False
-
+            value = client.incr(key, amount)
             if value > maximum:
                 client.decr(key, amount)
                 return False
@@ -65,23 +59,21 @@ class MemcachedBackend(RateLimiterBackend):
 
     def decr(self, key, amount, minimum, ttl):
         with self.pool.reserve(block=True) as client:
-            try:
-                value = client.decr(key, amount)
-                if value >= minimum:
-                    client.touch(key, time=int(ttl / 1000))
-                    return True
-                return False
-            except NotFound:
-                return False
+            return client.decr(key, amount) >= minimum
 
     def incr_and_sum(self, key, keys, amount, maximum, ttl):
         with self.pool.reserve(block=True) as client:
             while True:
-                value, cas = client.gets(key)
-                if value is None:
+                try:
+                    value, cas = client.gets(key)
+                except NotFound:
                     return False
 
-                total = sum(client.get_many(keys).values()) + amount
+                total = amount
+                for k, v in client.get_multi(keys).items():
+                    if k != key:
+                        total += v
+
                 if total > maximum:
                     return False
 
