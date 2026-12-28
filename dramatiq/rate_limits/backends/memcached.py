@@ -42,7 +42,9 @@ class MemcachedBackend(RateLimiterBackend):
 
     def __init__(self, *, pool=None, pool_size=8, **parameters):
         if pool is None:
-            pool = ClientPool(Client(**parameters), pool_size)
+            behaviors = {"cas": True}
+            behaviors.update(parameters.pop("behaviors", {}))
+            pool = ClientPool(Client(behaviors=behaviors, **parameters), pool_size)
         self.pool = pool
 
     def add(self, key, value, ttl):
@@ -59,7 +61,15 @@ class MemcachedBackend(RateLimiterBackend):
 
     def decr(self, key, amount, minimum, ttl):
         with self.pool.reserve(block=True) as client:
-            return client.decr(key, amount) >= minimum
+            try:
+                value = client.decr(key, amount)
+            except NotFound:
+                return False
+
+            if value >= minimum:
+                client.touch(key, time=int(ttl / 1000))
+                return True
+            return False
 
     def incr_and_sum(self, key, keys, amount, maximum, ttl):
         with self.pool.reserve(block=True) as client:
