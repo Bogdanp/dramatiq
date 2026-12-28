@@ -34,13 +34,13 @@ class MemcachedBackend(RateLimiterBackend):
       pool(ClientPool): An optional pylibmc client pool to use.  If
         this is passed, all other connection params are ignored.
       pool_size(int): The size of the connection pool to use.
-      **parameters: Connection parameters are passed directly to
-        :class:`pylibmc.Client`.
-
+      **parameters: Connection parameters are passed directly
+        to :class:`pylibmc.Client`.
     """
 
     def __init__(self, *, pool=None, pool_size=8, **parameters):
         if pool is None:
+            parameters.setdefault("behaviors", {"cas": True})
             pool = ClientPool(Client(**parameters), pool_size)
         self.pool = pool
 
@@ -57,10 +57,8 @@ class MemcachedBackend(RateLimiterBackend):
             return True
 
     def decr(self, key, amount, minimum, ttl):
-        ttl = int(ttl / 1000)
         with self.pool.reserve(block=True) as client:
-            value = client.decr(key, amount)
-            return value >= minimum
+            return client.decr(key, amount) >= minimum
 
     def incr_and_sum(self, key, keys, amount, maximum, ttl):
         ttl = int(ttl / 1000)
