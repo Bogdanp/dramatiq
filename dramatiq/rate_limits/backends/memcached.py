@@ -31,8 +31,8 @@ class MemcachedBackend(RateLimiterBackend):
       >>> backend = MemcachedBackend(servers=["127.0.0.1"], binary=True)
 
     Parameters:
-      pool(ClientPool): An optional pylibmc client pool to use.  If
-        this is passed, all other connection params are ignored.
+      pool(ClientPool): An optional pylibmc client pool to use.  If this
+        is passed, all other connection params are ignored.
       pool_size(int): The size of the connection pool to use.
       **parameters: Connection parameters are passed directly to
         :class:`pylibmc.Client`.
@@ -42,9 +42,8 @@ class MemcachedBackend(RateLimiterBackend):
 
     def __init__(self, *, pool=None, pool_size=8, **parameters):
         if pool is None:
-            behaviors = {"cas": True}
-            behaviors.update(parameters.pop("behaviors", {}))
-            pool = ClientPool(Client(behaviors=behaviors, **parameters), pool_size)
+            parameters.setdefault("behaviors", {"cas": True})
+            pool = ClientPool(Client(**parameters), pool_size)
         self.pool = pool
 
     def add(self, key, value, ttl):
@@ -80,7 +79,7 @@ class MemcachedBackend(RateLimiterBackend):
                     return False
 
                 total = amount
-                for k, v in client.get_multi(keys).items():
+                for k, v in client.get_multi(keys()).items():
                     if k != key:
                         total += v
 
