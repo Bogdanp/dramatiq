@@ -50,7 +50,11 @@ class MemcachedBackend(RateLimiterBackend):
 
     def incr(self, key, amount, maximum, ttl):
         with self.pool.reserve(block=True) as client:
-            return client.incr(key, amount) <= maximum
+            value = client.incr(key, amount)
+            if value > maximum:
+                client.decr(key, amount)
+                return False
+            return True
 
     def decr(self, key, amount, minimum, ttl):
         with self.pool.reserve(block=True) as client:

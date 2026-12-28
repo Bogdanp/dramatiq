@@ -75,3 +75,14 @@ def test_concurrent_rate_limiter_limits_concurrency(rate_limiter_backend):
 
     # I expect at most 4 calls to have succeeded
     assert 3 <= sum(calls) <= 4
+
+def test_refused_acquire_does_not_block_later_acquire(rate_limiter_backend):
+    mutex = ConcurrentRateLimiter(rate_limiter_backend, "refused-test", limit=1)
+
+    with mutex.acquire(raise_on_failure=False) as acquired:
+        assert acquired
+        with mutex.acquire(raise_on_failure=False) as refused:
+            assert not refused
+
+    with mutex.acquire(raise_on_failure=False) as acquired:
+        assert acquired
